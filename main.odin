@@ -1,6 +1,9 @@
 package calcstack
 
+import "core:container/topological_sort"
 import "core:fmt"
+import "core:log"
+import "core:math"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -11,9 +14,16 @@ import "core:unicode"
 
 Num :: f64
 
+Noop :: struct {}
+Return :: struct {}
+Call :: struct {
+	new_pc: int,
+}
+
 MonOp :: enum {
 	Drop,
 	Dup,
+	Print,
 }
 
 BinOp :: enum {
@@ -21,14 +31,60 @@ BinOp :: enum {
 	Minus,
 	Mult,
 	Div,
+	Mod,
 	Swap,
+}
+
+
+Loop :: struct {
+	less:    bool,
+	greater: bool,
+	eq:      bool,
+	end:     int,
+}
+
+If :: struct {
+	less:        bool,
+	greater:     bool,
+	eq:          bool,
+	else_branch: int,
+}
+
+Jump :: struct {
+	new_pc: int,
+}
+
+Proc :: struct {
+	end: int,
+}
+
+populate_scope :: proc(tok: ^Token, end_idx: int) {
+	switch &v in tok.value {
+	case Loop:
+		v.end = end_idx
+	case If:
+		v.else_branch = end_idx
+	case Jump:
+		v.new_pc = end_idx
+	case Proc:
+		v.end = end_idx
+	case MonOp, BinOp, f64, Noop, Call, Return:
+		assert(false)
+	}
 }
 
 Token :: struct {
 	value:   union {
+		Noop,
 		Num,
 		MonOp,
 		BinOp,
+		Loop,
+		Jump,
+		If,
+		Proc,
+		Call,
+		Return,
 	},
 	literal: string,
 	file:    string,
@@ -43,7 +99,7 @@ ParseError :: struct {
 }
 EvalError :: struct {
 	message:     string,
-	top_ofstack: []f64,
+	top_ofstack: []Num,
 	token:       Token,
 }
 
@@ -76,10 +132,23 @@ lex :: proc(src_code: string, filename: string) -> [dynamic]Token {
 	return tokens
 }
 
-tokenize :: proc(toks: ^[dynamic]Token) -> [dynamic]ParseError {
+
+Scope_Parse_Stack_Entry :: struct {
+	scope_haver_index: int,
+	end_marker:        string,
+}
+
+tokenize :: proc(toks: []Token) -> (map[string]int, [dynamic]ParseError) {
+	scope_stack := make([dynamic]Scope_Parse_Stack_Entry)
+	proc_locations := make(map[string]int)
+
+
+	defer delete(scope_stack)
 	pok: bool
 	errors := make([dynamic]ParseError)
-	for &t in toks {
+	not_found := make([dynamic]int)
+	defer delete(not_found)
+	for &t, i in toks {
 		number := true
 		for c in t.literal {
 			if !unicode.is_digit(c) {number = false; break}
@@ -97,6 +166,8 @@ tokenize :: proc(toks: ^[dynamic]Token) -> [dynamic]ParseError {
 			t.value = BinOp.Minus
 		case "*":
 			t.value = BinOp.Mult
+		case "%":
+			t.value = BinOp.Mod
 		case "/":
 			t.value = BinOp.Div
 		case "swap":
@@ -105,24 +176,137 @@ tokenize :: proc(toks: ^[dynamic]Token) -> [dynamic]ParseError {
 			t.value = MonOp.Dup
 		case "drop":
 			t.value = MonOp.Drop
+		case "print":
+			t.value = MonOp.Print
+		case "loop-lt", "loop-leq", "loop-gt", "loop-geq", "loop-eq", "loop-neq":
+			t.value = Loop {
+				less    = t.literal ==
+					"loop-lt" || t.literal == "loop-leq" || t.literal == "loop-neq",
+				greater = t.literal ==
+					"loop-gt" || t.literal == "loop-geq" || t.literal == "loop-neq",
+				eq      = t.literal ==
+					"loop-leq" || t.literal == "loop-geq" || t.literal == "loop-eq",
+			}
+			append(
+				&scope_stack,
+				Scope_Parse_Stack_Entry{scope_haver_index = i, end_marker = "end-loop"},
+			)
+
+		case "end-loop":
+			if scope_stack[len(scope_stack) - 1].end_marker != "end-loop" {
+				err := ParseError {
+					token   = t,
+					message = fmt.tprintf("Unexpected 'end-loop'"),
+				}
+				append(&errors, err)
+			}
+			shi := pop(&scope_stack).scope_haver_index
+			t.value = Jump {
+				new_pc = shi,
+			}
+			populate_scope(&toks[shi], i)
+
+		case "if-lt", "if-leq", "if-gt", "if-geq", "if-eq", "if-neq":
+			t.value = If {
+				less    = t.literal == "if-lt" || t.literal == "if-leq" || t.literal == "if-neq",
+				greater = t.literal == "if-gt" || t.literal == "if-geq" || t.literal == "if-neq",
+				eq      = t.literal == "if-leq" || t.literal == "if-geq" || t.literal == "if-eq",
+			}
+			append(
+				&scope_stack,
+				Scope_Parse_Stack_Entry{scope_haver_index = i, end_marker = "else"},
+			)
+
+		case "else":
+			if scope_stack[len(scope_stack) - 1].end_marker != t.literal {
+				err := ParseError {
+					token   = t,
+					message = fmt.tprintf("Unexpected %v", t.literal),
+				}
+				append(&errors, err)
+			}
+			shi := pop(&scope_stack).scope_haver_index
+			t.value = Jump{}
+			append(
+				&scope_stack,
+				Scope_Parse_Stack_Entry{scope_haver_index = i, end_marker = "end-if"},
+			)
+			populate_scope(&toks[shi], i + 1)
+		case "end-if":
+			if scope_stack[len(scope_stack) - 1].end_marker != t.literal {
+				err := ParseError {
+					token   = t,
+					message = fmt.tprintf("Unexpected %v", t.literal),
+				}
+				append(&errors, err)
+			}
+			shi := pop(&scope_stack).scope_haver_index
+			populate_scope(&toks[shi], i + 1)
+			t.value = Noop{}
+		case "end-proc":
+			if scope_stack[len(scope_stack) - 1].end_marker != t.literal {
+				err := ParseError {
+					token   = t,
+					message = fmt.tprintf("Unexpected %v", t.literal),
+				}
+				append(&errors, err)
+			}
+			shi := pop(&scope_stack).scope_haver_index
+			populate_scope(&toks[shi], i)
+			t.value = Return{}
+		}
+		if strings.starts_with(t.literal, "proc:") {
+			name := t.literal[len("proc:"):]
+			proc_locations[name] = i
+			t.value = Proc{}
+			append(
+				&scope_stack,
+				Scope_Parse_Stack_Entry{scope_haver_index = i, end_marker = "end-proc"},
+			)
 		}
 		if t.value != nil {continue}
 
+		append(&not_found, i)
+	}
+	for nf in not_found {
+		t := &toks[nf]
+		if t.literal in proc_locations {
+			t.value = Call {
+				new_pc = proc_locations[t.literal],
+			}
+			continue
+		}
+		fmt.println(proc_locations)
 		err := ParseError {
-			token   = t,
+			token   = t^,
 			message = "Could not parse",
 		}
 		append(&errors, err)
 	}
-	if len(errors) == 0 {delete(errors); return nil}
-	return errors
+	if len(scope_stack) != 0 {
+		err := ParseError {
+			token   = toks[len(toks) - 1],
+			message = "Unexpected EOF, did not close scope",
+		}
+		append(&errors, err)
+	}
+	if len(errors) == 0 {delete(errors); return proc_locations, nil}
+	delete(proc_locations)
+	return nil, errors
 }
 
 eval :: proc(toks: []Token) -> Maybe(EvalError) {
-	stack := make([dynamic]f64)
-	for t in toks {
+	stack := make([dynamic]Num)
+	defer delete(stack)
+	call_stack := make([dynamic]int)
+	defer delete(call_stack)
+	pc := 0
+	for pc < len(toks) {
+		log.log(.Debug, "pc = ", pc, stack[:])
+		t := toks[pc]
 		switch v in t.value {
-		case f64:
+		case Noop:
+		case Num:
 			append(&stack, v)
 		case MonOp:
 			if len(stack) < 1 {
@@ -134,6 +318,9 @@ eval :: proc(toks: []Token) -> Maybe(EvalError) {
 				return err
 			}
 			switch v {
+			case .Print:
+				v := pop(&stack)
+				fmt.println(v)
 			case .Drop:
 				pop(&stack)
 			case .Dup:
@@ -160,26 +347,66 @@ eval :: proc(toks: []Token) -> Maybe(EvalError) {
 				c = a * b
 			case .Div:
 				c = a / b
+			case .Mod:
+				c = math.remainder(a, b)
 			case .Swap:
 				append(&stack, b)
 				c = a
 			}
 			append(&stack, c)
+		case Loop:
+			if len(stack) < 2 {
+				err := EvalError {
+					message     = "Loops consume 2 arguments for the comparison",
+					top_ofstack = slice.clone(stack[:], context.temp_allocator),
+					token       = t,
+				}
+				return err
+			}
+			b := pop(&stack)
+			a := pop(&stack)
+			should_loop := v.eq && (a == b) || (v.less && a < b) || (!v.less && a > b)
+			if !should_loop {pc = v.end}
+		case Jump:
+			pc = v.new_pc - 1
+		case If:
+			if len(stack) < 2 {
+				err := EvalError {
+					message     = "If consume 2 arguments for the comparison",
+					top_ofstack = slice.clone(stack[:], context.temp_allocator),
+					token       = t,
+				}
+				return err
+			}
+			b := pop(&stack)
+			a := pop(&stack)
+			if_else_pred := v.eq && (a == b) || (v.less && a < b) || (v.greater && a > b)
+			if !if_else_pred {pc = v.else_branch}
+		case Proc:
+			pc = v.end
+		case Call:
+			append(&call_stack, pc)
+			pc = v.new_pc
+		case Return:
+			pc = pop(&call_stack)
 		}
+		pc += 1
 	}
 	fmt.println(stack)
-	delete(stack)
 	return nil
 }
 
 main :: proc() {
-	toks := lex("4 dup * ", "")
-	for t in toks {
-		fmt.println(t)
-	}
-	errs := tokenize(&toks)
+	// context.logger = log.create_console_logger()
+	// toks := lex("0 dup 5 loop-lt dup print 1 + dup 5 end-loop", "")
+	// toks := lex( "proc:dupe end-proc 0 dup 20 loop-lt dup  2 % 0 if-eq  dup print else end-if 1 + dup 20 end-loop dupe", "",)
+	toks := lex("proc:dd 1 print 2 print end-proc dd dd dd", "")
+	procs, errs := tokenize(toks[:])
 	for err in errs {
 		fmt.println(err)
+	}
+	for t, i in toks {
+		fmt.println(i, t)
 	}
 	err := eval(toks[:])
 	if err != nil {
