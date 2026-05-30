@@ -1,9 +1,10 @@
 package calcstack
 
-import "core:container/topological_sort"
+import "core:flags"
 import "core:fmt"
 import "core:log"
 import "core:math"
+import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -138,12 +139,13 @@ Scope_Parse_Stack_Entry :: struct {
 	end_marker:        string,
 }
 
-tokenize :: proc(toks: []Token) -> (map[string]int, [dynamic]ParseError) {
+tokenize :: proc(toks: []Token) -> [dynamic]ParseError {
 	scope_stack := make([dynamic]Scope_Parse_Stack_Entry)
-	proc_locations := make(map[string]int)
-
-
 	defer delete(scope_stack)
+
+	proc_locations := make(map[string]int)
+	defer delete(proc_locations)
+
 	pok: bool
 	errors := make([dynamic]ParseError)
 	not_found := make([dynamic]int)
@@ -290,9 +292,8 @@ tokenize :: proc(toks: []Token) -> (map[string]int, [dynamic]ParseError) {
 		}
 		append(&errors, err)
 	}
-	if len(errors) == 0 {delete(errors); return proc_locations, nil}
-	delete(proc_locations)
-	return nil, errors
+	if len(errors) == 0 {delete(errors); return nil}
+	return errors
 }
 
 eval :: proc(toks: []Token) -> Maybe(EvalError) {
@@ -396,12 +397,35 @@ eval :: proc(toks: []Token) -> Maybe(EvalError) {
 	return nil
 }
 
+
 main :: proc() {
+	Options :: struct {
+		file: ^os.File `args:"pos=0,file=r" usage:"Input file"`,
+	}
 	// context.logger = log.create_console_logger()
 	// toks := lex("0 dup 5 loop-lt dup print 1 + dup 5 end-loop", "")
 	// toks := lex( "proc:dupe end-proc 0 dup 20 loop-lt dup  2 % 0 if-eq  dup print else end-if 1 + dup 20 end-loop dupe", "",)
-	toks := lex("proc:dd 1 print 2 print end-proc dd dd dd", "")
-	procs, errs := tokenize(toks[:])
+	// "proc:square dup * end-proc 0 dup 20 loop-leq dup square print 1 + dup 20 end-loop",
+	opt: Options
+	flags.parse_or_exit(&opt, os.args, .Odin)
+	if opt.file == nil {
+		opt.file = os.stdin
+	}
+	data, rerr := os.read_entire_file_from_file(opt.file, context.allocator)
+	if rerr != nil {
+		fmt.eprintln(rerr)
+		panic("could not read file")
+	}
+	finfo, ferr := os.fstat(opt.file, context.allocator)
+	if rerr != nil {
+		fmt.eprintln(ferr)
+		panic("could not get file info")
+	}
+	defer os.file_info_delete(finfo, context.allocator)
+	src_code := string(data)
+
+	toks := lex(src_code, finfo.fullpath)
+	errs := tokenize(toks[:])
 	for err in errs {
 		fmt.println(err)
 	}

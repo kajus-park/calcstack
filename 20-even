@@ -1,0 +1,6 @@
+0 dup 20 loop-lt 
+  dup 2 % 0 if-eq  
+    dup print 
+  else 
+  end-if 
+  1 + dup 20 end-loop 

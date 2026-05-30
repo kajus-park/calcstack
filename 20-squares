@@ -1,0 +1,9 @@
+
+proc:square 
+  dup * 
+end-proc 
+
+0 dup 20 loop-leq 
+  dup square print 
+  1 + 
+dup 20 end-loop
