@@ -146,18 +146,13 @@ tokenize :: proc(toks: []Token) -> [dynamic]ParseError {
 	proc_locations := make(map[string]int)
 	defer delete(proc_locations)
 
-	pok: bool
 	errors := make([dynamic]ParseError)
 	not_found := make([dynamic]int)
 	defer delete(not_found)
 	for &t, i in toks {
-		number := true
-		for c in t.literal {
-			if !unicode.is_digit(c) {number = false; break}
-		}
-		if number {
-			t.value, pok = strconv.parse_f64(t.literal)
-			assert(pok)
+		num, pok := strconv.parse_f64(t.literal)
+		if pok {
+			t.value = num
 			continue
 		}
 
